@@ -668,7 +668,7 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
 import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-         waitForPendingWrites, doc, getDoc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
+         waitForPendingWrites, doc, getDoc, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { courbe, injecterStylesViz, VIZ_COLORS, MESURES } from "./viz.js";
 import { bilanCycle } from "./bilan.js";
 import { creerIcs, telechargerIcs, lienGoogleAgenda, fmtJourLong,
@@ -677,6 +677,7 @@ import { creerIcs, telechargerIcs, lienGoogleAgenda, fmtJourLong,
 import { lienParrainage, texteInvitation } from "./parrainage.js";
 import { formatDe, resumeBloc, phasesDuBloc } from "./formats.js";
 import { initAlimentation, ouvrirAlimentation } from "./alimentation-client.js";
+import { estMur, envoyerBrouillon } from "./envoi-auto.js";
 injecterStylesViz();
 
 const firebaseConfig = {
@@ -923,6 +924,8 @@ async function boot(){
 async function demarrerSuivi(progSnap){
   try{
     program = progSnap.exists() ? progSnap.data() : {};
+    // Séance remplie puis jamais validée : elle part avant l'affichage (5 s au plus).
+    await Promise.race([envoyerOubliees(), new Promise(r => setTimeout(r, 5000))]);
     if(estEnCycle(program)) await chargerHistoriqueCycle();
     $('#greeting').textContent = clientName ? `SALUT ${clientName.split(' ')[0].toUpperCase()}` : 'TA SEMAINE';
     renderWeekStrip();
@@ -940,6 +943,12 @@ async function demarrerSuivi(progSnap){
     chargerRdv();
     loadWeekStatuses();
     surveillerEnvois();
+    setInterval(envoyerOubliees, 60000);
+    document.addEventListener('visibilitychange', ()=>{
+      if(document.hidden) pousserBrouillon();      // téléphone verrouillé / appli quittée
+      else envoyerOubliees();
+    });
+    window.addEventListener('pagehide', pousserBrouillon);
   } catch(e){
     console.error('[ARD] Echec de l\'affichage du suivi', e);
     show('#notFoundState');
@@ -1412,6 +1421,10 @@ async function renderDay(key){
   // retirerait une séance du forfait sans que personne ne s'en aperçoive.
   let avecCoach = existing ? !!existing.avecCoach : false;
   const draftRestored = restoreDraft(draftKey, exercices, (n)=>{ notesGlobales = n; });
+  if(draftRestored){
+    const att = lireAttente(sessionId);
+    if(att) avecCoach = !!att.seance.avecCoach;
+  }
 
   let html = '';
   if(enCycle){
@@ -1459,6 +1472,7 @@ async function renderDay(key){
       <span class="fill" id="btnFill"></span>
       <span class="label" id="btnLabel">${existing ? 'RENVOYER MA SÉANCE' : 'SÉANCE TERMINÉE'}</span>
     </button>
+    <p class="sub" style="margin:10px 0 0;text-align:center;font-size:0.8rem;">Si tu oublies de valider, ta séance part toute seule 30 min après ta dernière saisie.</p>
     <div class="error-msg" id="errorMsg"></div>
   </form>`;
   wrap.innerHTML = html;
@@ -1490,9 +1504,45 @@ async function renderDay(key){
   $$('.coach-opt').forEach(b => b.addEventListener('click', ()=>{
     avecCoach = b.dataset.coach === 'oui';
     $$('.coach-opt').forEach(x => x.classList.toggle('on', x === b));
+    if(b.dataset.coach) apresSaisie($('#notesGlobales').value);
   }));
 
   loadLastTime(exercices, dateISO, token);
+
+  const cleFaite = enCycle ? cleCycleDu(key) : null;
+  const nomFait = enCycle ? nomDuJour(key) : '';
+  const contenuSeance = notes => ({
+    clientId, clientName, date: dateISO, day: key,
+    // Programme en cycle : la séance faite (« mardi » = Séance 2), qui fixe la suivante,
+    // et son nom (« Upper 1 »), lu par l'historique du coach.
+    ...(enCycle ? { seanceCle: cleFaite, seance: nomFait } : {}),
+    echauffement: dayData.echauffement || '',
+    exercises: dayData.exercises,
+    status: 'completed',
+    filledBy: clientName,
+    notesGlobales: String(notes || '').trim(),
+    avecCoach,
+    results: exercices.map(ex => ({
+      nom: ex.nom, seriesCible: ex.seriesCible, repCible: ex.repCible,
+      chargeCible: ex.chargeCible, reposCible: ex.reposCible,
+      rpeCible: ex.rpeCible,
+      sets: ex.sets.map(s => ({ reps: s.reps, charge: s.charge, rpe: s.rpe || '', done: !!s.done })),
+      remarque: (ex.remarque || '').trim(),
+      // Blocs au temps : ce qui compte est « fait ou non » et les tours tenus.
+      ...(ex.type && ex.type !== 'muscu'
+        ? { type: ex.type, travailCible: ex.travailCible, postesCible: ex.postesCible,
+            fait: !!ex.fait, score: String(ex.score || '').trim() }
+        : {}),
+      // Résumés lisibles, conservés pour l'affichage côté coach.
+      reps: ex.sets.map(s=>s.reps||'—').join(' / '),
+      charge: ex.sets.map(s=>s.charge||'—').join(' / ')
+    }))
+  });
+  // Après chaque saisie : la séance prête à partir est mise de côté (envoi-auto.js).
+  apresSaisie = notes => {
+    if(exercices.some(hasInput)) garderAttente(sessionId, { clientId, date: dateISO, majLe: Date.now(), seance: contenuSeance(notes) });
+    else oublierAttente(sessionId);       // tout effacé : plus rien à envoyer
+  };
 
   const form = $('#crForm');
   const submitBtn = $('#submitBtn');
@@ -1520,34 +1570,11 @@ async function renderDay(key){
     stopRest();
 
     try{
-      const etat = await envoyer(setDoc(doc(db, 'sessions', sessionId), {
-        clientId, clientName, date: dateISO, day: key,
-        // Programme en cycle : la séance faite (« mardi » = Séance 2), qui fixe la suivante,
-        // et son nom (« Upper 1 »), lu par l'historique du coach.
-        ...(enCycle ? { seanceCle: cleCycleDu(key), seance: nomDuJour(key) } : {}),
-        echauffement: dayData.echauffement || '',
-        exercises: dayData.exercises,
-        status: 'completed',
-        filledBy: clientName,
-        notesGlobales: $('#notesGlobales').value.trim(),
-        avecCoach,
-        completedAt: serverTimestamp(),
-        results: exercices.map(ex => ({
-          nom: ex.nom, seriesCible: ex.seriesCible, repCible: ex.repCible,
-          chargeCible: ex.chargeCible, reposCible: ex.reposCible,
-          rpeCible: ex.rpeCible,
-          sets: ex.sets.map(s => ({ reps: s.reps, charge: s.charge, rpe: s.rpe || '', done: !!s.done })),
-          remarque: (ex.remarque || '').trim(),
-          // Blocs au temps : ce qui compte est « fait ou non » et les tours tenus.
-          ...(ex.type && ex.type !== 'muscu'
-            ? { type: ex.type, travailCible: ex.travailCible, postesCible: ex.postesCible,
-                fait: !!ex.fait, score: String(ex.score || '').trim() }
-            : {}),
-          // Résumés lisibles, conservés pour l'affichage côté coach.
-          reps: ex.sets.map(s=>s.reps||'—').join(' / '),
-          charge: ex.sets.map(s=>s.charge||'—').join(' / ')
-        }))
-      }, { merge: true }), 'ta séance');
+      clearTimeout(draftTimer);
+      const etat = await envoyer(setDoc(doc(db, 'sessions', sessionId),
+        { ...contenuSeance($('#notesGlobales').value), completedAt: serverTimestamp(), envoiAuto: false },
+        { merge: true }), 'ta séance');
+      oublierAttente(sessionId);
       localStorage.removeItem(draftKey);
       if(enCycle){
         const faite = { date: dateISO, seanceCle: cleCycleDu(key), completedAt: new Date() };
@@ -1780,9 +1807,77 @@ function updateProgress(exercices){
 
 /* ------------------------------------------------- Brouillon local (salle) */
 let draftTimer = null;
+let apresSaisie = () => {};      // posé par renderDay : prépare l'envoi automatique
+
+/* --------------------------------- Séance remplie mais jamais validée */
+const PREFIXE_ATTENTE = 'ard:attente:';
+let brouillonTimer = null;
+let aPousser = null;             // sessionId dont la copie en ligne n'est pas à jour
+
+function lireAttente(id){
+  try{ return JSON.parse(localStorage.getItem(PREFIXE_ATTENTE + id) || 'null'); }catch(e){ return null; }
+}
+function garderAttente(id, b){
+  try{ localStorage.setItem(PREFIXE_ATTENTE + id, JSON.stringify(b)); }catch(e){ return; }
+  if(aPousser && aPousser !== id) pousserBrouillon();
+  aPousser = id;
+  // Copie en ligne au plus toutes les 15 s, pour ne pas écrire à chaque frappe.
+  if(!brouillonTimer) brouillonTimer = setTimeout(pousserBrouillon, 15000);
+}
+function pousserBrouillon(){
+  clearTimeout(brouillonTimer); brouillonTimer = null;
+  const id = aPousser; aPousser = null;
+  const b = id && lireAttente(id);
+  if(b) setDoc(doc(db, 'brouillons', id), b).catch(e => console.warn('[ARD] Brouillon non sauvegardé en ligne', e && e.code));
+}
+function oublierAttente(id){
+  if(aPousser === id) aPousser = null;
+  try{ localStorage.removeItem(PREFIXE_ATTENTE + id); }catch(e){}
+  deleteDoc(doc(db, 'brouillons', id)).catch(e => console.warn('[ARD] Brouillon non effacé', e && e.code));
+}
+
+let envoiAutoEnCours = false;
+async function envoyerOubliees(){
+  if(envoiAutoEnCours) return;
+  envoiAutoEnCours = true;
+  try{
+    const cles = Object.keys(localStorage).filter(k => k.startsWith(PREFIXE_ATTENTE + clientId + '_'));
+    for(const k of cles){
+      const id = k.slice(PREFIXE_ATTENTE.length);
+      const b = lireAttente(id);
+      if(!estMur(b)) continue;
+      try{
+        const seance = await envoyerBrouillon({ db, doc, getDoc, setDoc, deleteDoc }, b, p => envoyer(p, 'ta séance'));
+        // Une saisie arrivée entre-temps reste en attente.
+        if((lireAttente(id) || {}).majLe !== b.majLe) continue;
+        localStorage.removeItem(k);
+        Object.keys(localStorage).filter(x => x === `ard:draft:${id}` || x.startsWith(`ard:draft:${id}:`))
+          .forEach(x => localStorage.removeItem(x));
+        if(seance) apresEnvoiAuto(seance);
+      } catch(e){
+        console.warn('[ARD] Envoi automatique remis à plus tard', e && e.code, e);
+      }
+    }
+  } finally { envoiAutoEnCours = false; }
+}
+// Page déjà affichée : on met à jour le bandeau et le jour concerné.
+function apresEnvoiAuto(seance){
+  if($('#mainView').style.display === 'none' || !$('#mainView').offsetParent) return;
+  if(estEnCycle(program) && seance.seanceCle){
+    sessionsCycle = sessionsCycle.filter(s => s.date !== seance.date)
+      .concat({ date: seance.date, seanceCle: seance.seanceCle, completedAt: seance.completedAt });
+  }
+  const jour = DAYS.find(([k]) => isoLocal(WEEK_DATES[k]) === seance.date);
+  if(!jour) return;
+  doneDays.add(jour[0]);
+  renderWeekStrip();
+  if(selectedDay === jour[0]) renderDay(selectedDay);
+}
 function saveDraft(key, exercices, notes){
   clearTimeout(draftTimer);
+  const suite = apresSaisie;
   draftTimer = setTimeout(()=>{
+    suite(notes);
     try{
       localStorage.setItem(key, JSON.stringify({
         savedAt: Date.now(), notes,

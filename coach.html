@@ -1101,6 +1101,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { EXERCICES } from "./exercices.js";
 import { initAlimentationCoach, ouvrirAlimentationCoach } from "./alimentation-coach.js";
+import { estMur, envoyerBrouillon } from "./envoi-auto.js";
 import { courbe, mini, verdict, estim1RM, injecterStylesViz, VIZ_COLORS, MESURES } from "./viz.js";
 import { bilanCycle, bilanTexte, OBJECTIFS } from "./bilan.js";
 import { apercuSemaine, fmtDuree, GROUPES, GROUPES_PERSO, groupeDe, groupeCatalogue,
@@ -1226,12 +1227,29 @@ async function loadClients(){
   allClients.sort((a,b)=> (a.name||'').localeCompare(b.name||''));
   $('#searchField').style.display = allClients.length > 6 ? 'block' : 'none';
   renderClientList();
+  // D'abord les séances oubliées : statuts du jour et alertes en tiennent compte.
+  await envoyerBrouillonsOublies();
   loadTodayStatuses();
   loadInactivity();
   loadReprises();
   loadRetraits();
   loadProspects();
   chargerAvatars();
+}
+
+// Séances remplies mais jamais validées, dont le client a fermé la page (envoi-auto.js).
+async function envoyerBrouillonsOublies(){
+  try{
+    const snap = await getDocs(collection(db, 'brouillons'));
+    const murs = [];
+    snap.forEach(d => { const b = d.data(); if(estMur(b)) murs.push(b); });
+    const res = await Promise.allSettled(murs.map(b => envoyerBrouillon({ db, doc, getDoc, setDoc, deleteDoc }, b)));
+    res.filter(r => r.status === 'rejected').forEach(r => console.error('[ARD] Envoi automatique refusé', r.reason));
+    const n = res.filter(r => r.status === 'fulfilled' && r.value).length;
+    if(n) showToast(`${n} séance(s) oubliée(s) envoyée(s) automatiquement ✓`);
+  } catch(e){
+    console.error('[ARD] Lecture des brouillons impossible (règles Firestore à jour ?)', e && e.code, e);
+  }
 }
 
 // Statut du jour par client. On interroge l'ID déterministe de la séance du jour
@@ -2402,6 +2420,7 @@ async function refsDuClient(id, { avatar = true, seulementSante = false } = {}){
   if(seulementSante) return [...refs.values()];
   await parChamp('sessions');
   await parChamp('alimentation');
+  await parChamp('brouillons');
   // Bilans : rattachés au client, ou encore seulement au prospect dont il est issu.
   await parChamp('bilans');
   const psBilan = await getDocs(query(collection(db, 'prospects'), where('clientId', '==', id)));
@@ -2497,7 +2516,7 @@ const nomSlug = t => norm(t || 'client').replace(/[^a-z0-9]+/g, '-').replace(/^-
 
 $('#exportAllBtn').addEventListener('click', async ()=>{
   const avecPhotos = $('#exportPhotos').checked;
-  const noms = ['clients', 'programs', 'bilans', 'sessions', 'alimentation', 'aliments', 'measures', 'rdv', 'reprises', 'prospects', 'ventes', 'taches', 'factures', 'reglages', 'consentements'];
+  const noms = ['clients', 'programs', 'bilans', 'sessions', 'brouillons', 'alimentation', 'aliments', 'measures', 'rdv', 'reprises', 'prospects', 'ventes', 'taches', 'factures', 'reglages', 'consentements'];
   if(avecPhotos) noms.push('photos');
   spinner(true);
   $('#exportInfo').textContent = 'Export en cours…';
@@ -2532,7 +2551,7 @@ $('#exportClientBtn').addEventListener('click', async ()=>{
     const lectures = await Promise.allSettled([
       ...COLLECTIONS_PAR_ID.map(coll => getDoc(doc(db, coll, c.id)).then(d => { if(d.exists()) ranger(coll, d.id, d.data()); })),
       getDoc(doc(db, 'photos', avatarId(c.id))).then(d => { if(d.exists()) ranger('photos', d.id, d.data()); }),
-      ...['sessions', 'alimentation', 'photos', 'prospects', 'ventes', 'bilans'].map(coll =>
+      ...['sessions', 'brouillons', 'alimentation', 'photos', 'prospects', 'ventes', 'bilans'].map(coll =>
         getDocs(query(collection(db, coll), where('clientId', '==', c.id))).then(snap => snap.forEach(d => ranger(coll, d.id, d.data()))))
     ]);
     const refus = lectures.filter(r => r.status === 'rejected').length;
@@ -5595,7 +5614,7 @@ function renderHistoryRows(sessions){
       <div class="session-top">
         <div style="flex:1;min-width:0;">
           <div class="meta"><b>${escapeHtml(fmtDate(s.date))}</b> — ${escapeHtml(cap(s.day||''))}${s.seance ? ' · ' + escapeHtml(s.seance) : ''}</div>
-          <div class="submeta">${nbEx} exercice(s)${s.notesGlobales ? ' · remarque du client' : ''}${nbRem ? ` · 💬 ${nbRem} sur un exercice` : ''}${s.status==='completed' ? ' · touche pour le détail' : ''}</div>
+          <div class="submeta">${nbEx} exercice(s)${s.envoiAuto ? ' · envoyée automatiquement (non validée)' : ''}${s.notesGlobales ? ' · remarque du client' : ''}${nbRem ? ` · 💬 ${nbRem} sur un exercice` : ''}${s.status==='completed' ? ' · touche pour le détail' : ''}</div>
         </div>
         <span class="status ${escapeHtml(s.status||'pending')}">${statusLabel}</span>
       </div>

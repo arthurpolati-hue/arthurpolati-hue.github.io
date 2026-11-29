@@ -372,6 +372,17 @@ Boutons « Par jour de la semaine / Par cycle » en tête de l'onglet Entraînem
 - Profil gardé dans `clients.nutrition.profil` ; dernière pesée (`measures.entries`) proposée.
   « Reporter dans les objectifs » remplit les champs, le coach enregistre lui-même.
 
+**Envoi automatique d'une séance oubliée (29/11/2026)** — 30 min après la **dernière saisie**
+(`DELAI_MS`, `envoi-auto.js`), une séance remplie mais non validée devient une vraie séance.
+- Pas de serveur : pendant la saisie, copie prête à envoyer sur le téléphone (`ard:attente:{id}_{date}`)
+  et en ligne (`brouillons/{id}_{date}`, au plus toutes les 15 s et dès que la page est masquée).
+- Envoi par la page client (ouverture, retour au premier plan, minuterie d'une minute), sinon par
+  `coach.html` à son ouverture. Page client fermée et coach fermé : la séance attend.
+- N'écrase jamais une séance envoyée après la dernière saisie. `completedAt` = dernière saisie,
+  `envoiAuto: true` (l'historique coach l'indique). La validation manuelle efface le brouillon.
+- `brouillons` est inclus dans l'export, la sauvegarde et la suppression d'un client. Le client peut
+  effacer son brouillon (règle Firestore). Dit au client sous le bouton et dans `confidentialite.html`.
+
 ## 8. La suite
 
 - Suggestion de charge à partir du RPE, quand il y aura assez de clients.

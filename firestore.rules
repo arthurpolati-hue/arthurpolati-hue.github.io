@@ -70,6 +70,14 @@ service cloud.firestore {
       allow delete: if coach();
     }
 
+    // Séance en cours de saisie, pas encore validée : envoyée automatiquement 30 min après
+    // la dernière saisie (envoi-auto.js). Le lien client l'écrit puis l'efface par son ID.
+    match /brouillons/{docId} {
+      allow get:  if true;
+      allow list: if coach();
+      allow create, update, delete: if coach() || clientExiste(clientDeLId(docId));
+    }
+
     // Journal alimentaire : un document par client et par jour, "{clientId}_{YYYY-MM-DD}".
     // Même modèle que les séances : le lien client le lit et l'écrit par son ID, sans
     // jamais pouvoir lister ; le coach seul peut lister et supprimer.
